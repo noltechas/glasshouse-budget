@@ -1,0 +1,47 @@
+# Keeps the app's Supabase backend from pausing.
+#
+# Supabase pauses free-plan projects after 7 days without use, and a paused
+# project takes the whole app offline (that is what got 1.0 (6) rejected).
+# Every third day this asks the database for a row. Anonymous callers are
+# refused, but the refusal comes from Postgres itself, so the request still
+# counts as use. If the backend stops answering, the run fails and GitHub
+# emails the repo owner.
+
+name: Keep backend awake
+
+on:
+  schedule:
+    - cron: '17 14 */3 * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ask the database for a row
+        env:
+          SUPABASE_URL: https://ghmnjsvboylduhkeoaoc.supabase.co
+          SUPABASE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+        run: |
+          status=$(curl -sS -o body.json -w '%{http_code}' --retry 3 --retry-all-errors --max-time 30 \
+            -H "apikey: $SUPABASE_KEY" "$SUPABASE_URL/rest/v1/records?select=id&limit=1")
+          echo "HTTP $status"; cat body.json; echo
+          # 200 would mean anonymous reads are open (they shouldn't be); 401 with
+          # Postgres's permission error (42501) means the database answered.
+          if [ "$status" = 200 ] || { [ "$status" = 401 ] && grep -q 42501 body.json; }; then
+            echo "Backend is awake."
+          else
+            echo "::error::The backend didn't answer. It may be paused: restore it at https://supabase.com/dashboard/project/ghmnjsvboylduhkeoaoc"
+            exit 1
+          fi
+
+      # GitHub turns off scheduled workflows in a public repo after 60 days with
+      # no commits. Re-enabling it on each run keeps it going.
+      - name: Keep this schedule switched on
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow enable keep-alive.yml --repo "$GITHUB_REPOSITORY"
