@@ -2,16 +2,21 @@
 #
 # Supabase pauses free-plan projects after 7 days without use, and a paused
 # project takes the whole app offline (that is what got 1.0 (6) rejected).
-# Every third day this asks the database for a row. Anonymous callers are
-# refused, but the refusal comes from Postgres itself, so the request still
-# counts as use. If the backend stops answering, the run fails and GitHub
-# emails the repo owner.
+# Every day this calls keep_alive(), a database function anyone may call that
+# stamps the time in a one-row table, so the database does real work.
+#
+# It used to ask for a row of `records` and accept the refusal as proof the
+# server was up. That passed on Dec 2 and Dec 4, 2026, but the project paused
+# on Dec 6 anyway: refused requests don't count as use. So now only a
+# successful call passes, and if the backend doesn't answer, the run fails and
+# GitHub emails the repo owner.
 
 name: Keep backend awake
 
 on:
   schedule:
-    - cron: '17 14 */3 * *'
+    # Daily, so a run GitHub delays or skips can't add up to a week.
+    - cron: '17 14 * * *'
   workflow_dispatch:
 
 permissions:
@@ -22,20 +27,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Ask the database for a row
+      - name: Stamp the database's heartbeat
         env:
           SUPABASE_URL: https://ghmnjsvboylduhkeoaoc.supabase.co
           SUPABASE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
         run: |
           status=$(curl -sS -o body.json -w '%{http_code}' --retry 3 --retry-all-errors --max-time 30 \
-            -H "apikey: $SUPABASE_KEY" "$SUPABASE_URL/rest/v1/records?select=id&limit=1")
-          echo "HTTP $status"; cat body.json; echo
-          # 200 would mean anonymous reads are open (they shouldn't be); 401 with
-          # Postgres's permission error (42501) means the database answered.
-          if [ "$status" = 200 ] || { [ "$status" = 401 ] && grep -q 42501 body.json; }; then
-            echo "Backend is awake."
+            -X POST -H "apikey: $SUPABASE_KEY" -H 'Content-Type: application/json' -d '{}' \
+            "$SUPABASE_URL/rest/v1/rpc/keep_alive") || true
+          echo "HTTP $status"; cat body.json 2>/dev/null || true; echo
+          if [ "$status" = 200 ]; then
+            echo "Backend is awake and recorded the visit."
           else
-            echo "::error::The backend didn't answer. It may be paused: restore it at https://supabase.com/dashboard/project/ghmnjsvboylduhkeoaoc"
+            echo "::error::The backend didn't take the heartbeat. If it's paused, restore it at https://supabase.com/dashboard/project/ghmnjsvboylduhkeoaoc"
             exit 1
           fi
 
